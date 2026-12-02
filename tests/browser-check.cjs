@@ -1,6 +1,6 @@
 // Optional Windows integration check using the installed Edge and native Node WebSocket.
 const {spawn}=require('node:child_process');
-const {mkdtempSync,writeFileSync}=require('node:fs');
+const {mkdtempSync,writeFileSync,readFileSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join,resolve}=require('node:path');
 const {pathToFileURL}=require('node:url');
@@ -8,7 +8,7 @@ const assert=require('node:assert/strict');
 (async()=>{
   const port=19348,profile=mkdtempSync(join(tmpdir(),'tetris-edge-'));
   const edge=spawn('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',['--headless=new','--disable-gpu','--no-first-run',`--remote-debugging-port=${port}`,`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
-  let ws;
+  let ws, server;
   try{
     let targets;
     for(let i=0;i<80;i++){try{targets=await(await fetch(`http://127.0.0.1:${port}/json`)).json();if(targets.length)break;}catch{}await new Promise(r=>setTimeout(r,150));}
@@ -37,60 +37,56 @@ const assert=require('node:assert/strict');
     const sizes=await evaluate('({body:document.body.scrollWidth,viewport:innerWidth,ratio:document.getElementById("display").getBoundingClientRect().width/document.getElementById("display").getBoundingClientRect().height})');
     assert(sizes.body<=sizes.viewport);assert(Math.abs(sizes.ratio-.75)<.01);
     await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true}).then(r=>writeFileSync(join(tmpdir(),'tetris-mobile.png'),Buffer.from(r.data,'base64')));
-    const bleMenu = await evaluate(`(async () => {
-      const commands = [];
-      const $ = id => document.getElementById(id);
-      const overlay = $('overlay'), helpDialog = $('help-dialog');
-      const state = new EventTarget();
-      state.startNotifications = async () => {};
-      const command = { async writeValueWithResponse(bytes) {
-        commands.push(JSON.parse(new TextDecoder().decode(bytes)).action);
-      }};
-      const service = { async getCharacteristic(id) {
-        return id.startsWith('702a0002') ? state : command;
-      }};
-      const device = new EventTarget();
-      device.gatt = { async connect() { return { getPrimaryService: async () => service }; }};
-      Object.defineProperty(navigator, 'bluetooth', { configurable: true,
-        value: { requestDevice: async () => device } });
-      await $('connect').onclick();
-      const update = (status, menuSelection) => {
-        const packet = { v: 1, board: Array.from({length: 20}, () => Array(10).fill(0)),
-          active: null, next: 1, score: 0, lines: 0, level: 1, status, menuSelection };
-        state.value = new TextEncoder().encode(JSON.stringify(packet) + '\\n');
-        state.dispatchEvent(new Event('characteristicvaluechanged'));
-      };
-      update('menu', 0);
-      const staysInMenu = !overlay.classList.contains('hidden') && $('connect-menu').hidden &&
-        $('start').classList.contains('selected');
-      update('playing');
-      const legacyWarning = $('menu-hint').textContent.includes('firmware');
-      update('menu', 0);
-      // Physical button presses arrive solely as board notifications.
-      update('menu', 1);
-      const helpSelected = $('help').classList.contains('selected');
-      update('help', 1);
-      const helpOpened = helpDialog.open;
-      update('menu', 1);
-      const helpClosed = !helpDialog.open;
-      update('menu', 0);
-      const startSelected = $('start').classList.contains('selected');
-      update('playing', 0);
-      update('paused', 0);
-      const paused = $('pause').textContent === 'CONTINUAR';
-      update('menu', 0);
-      update('playing', 0);
-      update('over', 0);
-      const over = !$('round-end').classList.contains('hidden');
-      update('playing', 0);
-      await new Promise(resolve => setTimeout(resolve, 0));
-      return { legacyWarning, paused, over, staysInMenu, helpSelected, helpOpened, helpClosed, startSelected,
-        playing: overlay.classList.contains('hidden'), commands };
-    })()`);
-    assert.deepEqual(bleMenu, { legacyWarning: true, paused: true, over: true, staysInMenu: true, helpSelected: true, helpOpened: true,
-      helpClosed: true, startSelected: true, playing: true,
-      commands: ['sync'] });
-    assert.deepEqual(errors,[]);console.log('Browser checks passed: menu, start, keyboard, pause, restart, 240x320 canvas, responsive width, 3:4 aspect, no runtime exceptions. Screenshots in TEMP.');
+    const header = readFileSync('firmware/TetrisESP32_WiFi/site.h', 'utf8');
+    const html = header.split('R"SITE(')[1].split(')SITE"')[0];
+    const state = {v:1, board:Array.from({length:20},()=>Array(10).fill(0)),
+      active:{id:1,m:[[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],x:3,y:-1},
+      next:2,score:0,lines:0,level:1,status:'paused',screen:'menu',menuSelection:0};
+    const commands = [];
+    let available = true;
+    server = require('node:http').createServer((req,res) => {
+      const url = new URL(req.url,'http://localhost');
+      if (url.pathname === '/') { res.setHeader('Content-Type','text/html; charset=utf-8'); res.end(html); return; }
+      if (!available) { res.writeHead(503); res.end(); return; }
+      res.setHeader('Content-Type','application/json');
+      if (req.method === 'GET' && url.pathname === '/api/state') { res.end(JSON.stringify(state)); return; }
+      if (req.method === 'POST' && url.pathname === '/api/action') {
+        commands.push(url.searchParams.get('action'));
+        res.end('{"ok":true}'); return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise(ok => server.listen(0,'127.0.0.1',ok));
+    await call('Page.navigate',{url:'http://127.0.0.1:'+server.address().port});
+    const until = async expr => {
+      for(let i=0;i<80;i++){
+        if(await evaluate(expr)) return;
+        await new Promise(ok=>setTimeout(ok,50));
+      }
+      assert.fail(expr);
+    };
+    await until('document.querySelector("#connection-status")?.textContent === "Jogo executado no ESP32"');
+    await evaluate('document.getElementById("start").click()');
+    await new Promise(ok=>setTimeout(ok,250));
+    assert.deepEqual(commands,['start']);
+    assert(await evaluate('!document.getElementById("overlay").classList.contains("hidden")'));
+    state.screen = state.status = 'playing';
+    await until('document.getElementById("overlay").classList.contains("hidden")');
+    await evaluate('document.getElementById("pause").click()');
+    state.screen = state.status = 'paused';
+    await until('document.getElementById("pause").textContent === "CONTINUAR"');
+    state.screen = 'help';
+    await until('document.getElementById("help-dialog").open');
+    await evaluate('document.getElementById("close-help").click()');
+    state.screen = 'menu';
+    await until('!document.getElementById("help-dialog").open');
+    assert.deepEqual(commands,['start','pause','back']);
+    available = false;
+    await until('document.getElementById("start").disabled');
+    available = true;
+    await until('!document.getElementById("start").disabled');
+    assert.deepEqual(errors,[]);
+    console.log('Passed: offline, embedded HTTP site, authoritative state, actions, help, reconnect and mobile layout.');
     await call('Browser.close');
-  }finally{ws?.close();edge.kill();}
+  }finally{ws?.close();edge.kill();server?.close();server?.closeAllConnections();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

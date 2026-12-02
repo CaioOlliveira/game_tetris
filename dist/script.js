@@ -80,26 +80,83 @@ class TFTRenderer {
   }
 }
 
-// Proposed protocol, NOT UUIDs from an existing firmware. See README.
-const BLE_CONFIG=Object.freeze({service:'702a0001-3a5a-4b2e-9f4c-18c8e6503200',state:'702a0002-3a5a-4b2e-9f4c-18c8e6503200',command:'702a0003-3a5a-4b2e-9f4c-18c8e6503200'});
-class ESP32BLE {
-  constructor(onState,onStatus){this.onState=onState;this.onStatus=onStatus;this.connected=false;this.buffer='';this.decoder=new TextDecoder();this.queue=Promise.resolve();}
-  async connect(){if(!navigator.bluetooth)throw Error('Web Bluetooth indisponível. Use Chrome Android/desktop compatível e HTTPS ou localhost.');if(!window.isSecureContext)throw Error('Bluetooth exige HTTPS ou localhost. O modo offline continua disponível.');this.onStatus('Procurando ESP32…');try{this.device=await navigator.bluetooth.requestDevice({filters:[{services:[BLE_CONFIG.service]}]});this.device.addEventListener('gattserverdisconnected',()=>this.disconnected());const server=await this.device.gatt.connect(),service=await server.getPrimaryService(BLE_CONFIG.service);this.state=await service.getCharacteristic(BLE_CONFIG.state);this.command=await service.getCharacteristic(BLE_CONFIG.command);this.buffer='';this.decoder=new TextDecoder();this.state.addEventListener('characteristicvaluechanged',e=>this.receive(e.target.value));await this.state.startNotifications();this.connected=true;this.onStatus('Conectado · aguardando estado do ESP32');await this.send('sync');}catch(e){this.disconnect();throw e;}}
-  receive(value){this.buffer+=this.decoder.decode(value,{stream:true});if(this.buffer.length>16384){this.buffer='';this.onStatus('Pacote BLE excede o limite.');return;}let at;while((at=this.buffer.indexOf('\n'))>=0){const line=this.buffer.slice(0,at);this.buffer=this.buffer.slice(at+1);try{const s=JSON.parse(line);if(!ESP32BLE.valid(s))throw Error();this.onState(s);}catch{this.onStatus('Estado BLE inválido; aguardando novo pacote.');}}}
-  static valid(s){const integer=(n,min,max)=>Number.isInteger(n)&&n>=min&&n<=max;if (s?.v === 1 && ['menu','help'].includes(s.status)) return integer(s.menuSelection,0,1);return s&&s.v===1&&Array.isArray(s.board)&&s.board.length===20&&s.board.every(r=>Array.isArray(r)&&r.length===10&&r.every(v=>integer(v,0,7)))&&integer(s.score,0,999999999)&&integer(s.lines,0,9999999)&&integer(s.level,1,999999)&&integer(s.next,1,7)&&['playing','paused','over'].includes(s.status)&&(s.menuSelection===undefined||integer(s.menuSelection,0,1))&&(s.active===null||(s.active&&integer(s.active.id,1,7)&&integer(s.active.x,-4,9)&&integer(s.active.y,-4,19)&&Array.isArray(s.active.m)&&s.active.m.length>=2&&s.active.m.length<=4&&s.active.m.every(r=>Array.isArray(r)&&r.length===s.active.m.length&&r.every(v=>v===0||v===s.active.id))&&s.active.m.flat().filter(Boolean).length===4&&s.active.m.every((r,dy)=>r.every((v,dx)=>!v||(s.active.x+dx>=0&&s.active.x+dx<10&&s.active.y+dy<20)))));}
-  send(action){if(!this.connected)return Promise.resolve();this.queue=this.queue.catch(()=>{}).then(async()=>{if(this.connected)await this.command.writeValueWithResponse(new TextEncoder().encode(JSON.stringify({v:1,action})+'\n'));}).catch(()=>{this.onStatus('Falha ao enviar comando ao ESP32.');});return this.queue;}
-  disconnected(){this.connected=false;this.onStatus('Desconectado · modo offline disponível');}
-  disconnect(){if(this.device?.gatt.connected)this.device.gatt.disconnect();this.disconnected();}
+function validState(state) {
+  const bounded = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+  if (!state || state.v !== 1 || !['playing','paused','over'].includes(state.status)) return false;
+  if (state.screen !== state.status && !['menu','help'].includes(state.screen)) return false;
+  if (!bounded(state.menuSelection, 0, 1) || !bounded(state.next, 1, 7)) return false;
+  if (![state.score,state.lines,state.level].every(Number.isSafeInteger) ||
+      state.score < 0 || state.lines < 0 || state.level < 1) return false;
+  if (!Array.isArray(state.board) || state.board.length !== 20 ||
+      !state.board.every(row => Array.isArray(row) && row.length === 10 &&
+        row.every(id => bounded(id, 0, 7)))) return false;
+  const piece = state.active;
+  return piece && bounded(piece.id, 1, 7) && bounded(piece.x, -3, 9) && bounded(piece.y, -4, 19) &&
+    Array.isArray(piece.m) && piece.m.length === 4 && piece.m.every(row =>
+      Array.isArray(row) && row.length === 4 && row.every(id => id === 0 || id === piece.id)) &&
+    piece.m.flat().filter(Boolean).length === 4;
+}
+
+// One HTTP request at a time. Read authoritative state after each write, even after a lost acknowledgement.
+class EspHttp {
+  constructor(onState, onError) {
+    this.onState = onState;
+    this.onError = onError;
+    this.pending = [];
+    this.ready = false;
+    this.busy = false;
+  }
+  async request(path, method) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await fetch(path, {method, signal: controller.signal, cache: 'no-store', mode: 'same-origin'});
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      return await response.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  send(action) {
+    if (!this.ready || this.pending.length >= 8) return;
+    if (action === 'down' && this.pending.includes(action)) return;
+    this.pending.push(action);
+    this.poll();
+  }
+  async poll() {
+    if (this.busy) return;
+    clearTimeout(this.timer);
+    if (document.hidden) { this.pending.length = 0; return; }
+    this.busy = true;
+    try {
+      const action = this.pending.shift();
+      if (action) {
+        const reply = await this.request('/api/action?action=' + encodeURIComponent(action), 'POST');
+        if (!reply.ok) throw Error('Comando recusado');
+      }
+      const state = await this.request('/api/state', 'GET');
+      if (!validState(state)) throw Error('Estado inválido');
+      this.ready = true;
+      this.onState(state);
+    } catch {
+      this.ready = false;
+      this.pending.length = 0;
+      this.onError();
+    } finally {
+      this.busy = false;
+      this.timer = setTimeout(() => this.poll(), this.ready ? (this.pending.length ? 0 : 100) : 1000);
+    }
+  }
 }
 
 if(typeof document!=='undefined'){
-const $=id=>document.getElementById(id),audio=new RetroAudio(),game=new TetrisEngine(e=>audio.play(e)),renderer=new TFTRenderer($('display'));
-let remote = null, connecting = false, last = 0;
-let screen = 'menu', menuSelection = 0, legacyStarted = false;
+const $ = id => document.getElementById(id);
+const audio = new RetroAudio(), renderer = new TFTRenderer($('display'));
+const hostedByEsp = document.documentElement.dataset.host === 'esp32' && location.protocol === 'http:';
+const game = hostedByEsp ? null : new TetrisEngine(event => audio.play(event));
+let remote = null, last = 0, screen = 'menu', menuSelection = 0;
 const overlay = $('overlay'), helpDialog = $('help-dialog');
 const menuButtons = [$('start'), $('help')];
-const connectHint = 'Conecte o ESP32 para usar os botões físicos.';
-const legacyHint = 'Este firmware só envia a partida. Grave o firmware atualizado para usar Girar no menu.';
 
 function selectMenu(index) {
   menuSelection = index;
@@ -117,77 +174,57 @@ function showScreen(next) {
   if (next !== 'help' && helpDialog.open) helpDialog.close();
 }
 
-const ble = new ESP32BLE(state => {
+const hardware = hostedByEsp ? new EspHttp(state => {
   remote = state;
-  const legacy = state.menuSelection === undefined;
-  if (!legacy) selectMenu(state.menuSelection);
-  $('menu-hint').textContent = legacy ? legacyHint : 'Esquerda ↓ · Descer ↑ · Girar confirma';
-  $('connection-status').textContent = legacy ? legacyHint : 'Controle físico conectado';
-  showScreen(legacy && !legacyStarted ? (helpDialog.open ? 'help' : 'menu') : state.status);
-}, message => {
-  const active = ble.connected;
+  selectMenu(state.menuSelection);
+  showScreen(state.screen);
+  $('connection-status').textContent = 'Jogo executado no ESP32';
+  $('menu-hint').textContent = 'Esquerda ↓ · Descer ↑ · Girar confirma';
+  menuButtons.forEach(button => button.disabled = false);
+  $('restart').disabled = false;
+}, () => {
+  clearInputs();
+  const message = 'Aguardando o ESP32. Confira a conexão com TETRIS-ESP32.';
   $('connection-status').textContent = message;
-  $('connection-title').textContent = active ? 'ESP32 conectado' : 'Modo independente';
-  $('connect').querySelector('span').textContent = active ? 'DESCONECTAR' : 'CONECTAR ESP32';
-  $('connect-menu').hidden = active;
-  document.querySelector('.local').innerHTML = active ? '<i></i> MODO ESP32' : '<i></i> MODO OFFLINE';
-  if (!active && (remote || game.status === 'menu' || !connecting)) {
-    remote = null;
-    legacyStarted = false;
-    game.status = 'menu';
-    selectMenu(0);
-    showScreen('menu');
-  }
-  if (active && !remote) {
-    game.status = 'menu';
-    showScreen('menu');
-  }
-  $('menu-hint').textContent = active || connecting ? message : connectHint;
-});
+  $('menu-hint').textContent = message;
+  for (const button of [...menuButtons, $('restart'), $('pause')]) button.disabled = true;
+}) : null;
 
 function start() {
-  audio.unlock();
   clearInputs();
-  if (ble.connected) {
-    if (!remote) return;
-    if (remote.menuSelection === undefined) legacyStarted = true;
-    ble.send('restart');
-    return;
-  }
+  if (hardware) return hardware.send(screen === 'over' ? 'restart' : 'start');
+  audio.unlock();
   game.start();
   showScreen('playing');
 }
-
 function showHelp() {
   clearInputs();
-  if (ble.connected && remote?.menuSelection !== undefined) {
-    ble.send('help');
-    return;
-  }
-  showScreen('help');
+  if (hardware) hardware.send('help');
+  else showScreen('help');
 }
-
 function closeHelp() {
-  if (ble.connected && remote?.status === 'help') ble.send('rotate');
+  if (hardware) hardware.send('back');
   else showScreen('menu');
 }
-
 function action(name) {
+  if (hardware) {
+    if (screen === 'help' && name === 'rotate') closeHelp();
+    else hardware.send(name);
+    return;
+  }
   audio.unlock();
-  if (helpDialog.open) {
+  if (screen === 'help') {
     if (name === 'rotate') closeHelp();
-    return;
-  }
-  if (!overlay.classList.contains('hidden')) {
-    if (!['left', 'down', 'rotate'].includes(name)) return;
-    if (ble.connected && !remote) return;
-    if (ble.connected && remote.menuSelection !== undefined) ble.send(name);
-    else if (name === 'rotate') menuButtons[menuSelection].click();
-    else selectMenu(name === 'left' ? 1 : 0);
-    return;
-  }
-  if(ble.connected){ble.send(name);return;}
-  if(name==='pause'){game.pause();showScreen(game.status);clearInputs();}else if(name==='left')game.move(-1);else if(name==='right')game.move(1);else if(name==='rotate')game.rotate();else if(name==='down')game.down(true);else if(name==='drop')game.hardDrop();
+  } else if (screen === 'menu') {
+    if (name === 'rotate') menuButtons[menuSelection].click();
+    else if (name === 'left' || name === 'down') selectMenu(name === 'left' ? 1 : 0);
+  } else if (name === 'pause') {
+    game.pause(); showScreen(game.status); clearInputs();
+  } else if (name === 'left') game.move(-1);
+  else if (name === 'right') game.move(1);
+  else if (name === 'rotate') game.rotate();
+  else if (name === 'down') game.down(true);
+  else if (name === 'drop') game.hardDrop();
 }
 const held = new Map();
 function clearInputs() { held.clear(); }
@@ -205,13 +242,28 @@ $('help').onclick=showHelp;
 $('close-help').onclick=closeHelp;
 helpDialog.addEventListener('cancel', event => { event.preventDefault(); closeHelp(); });
 selectMenu(0);
-async function connect(){if(connecting)return;if(ble.connected){ble.disconnect();return;}connecting=true;try{await ble.connect();}catch(e){$('connection-status').textContent=e.name==='NotFoundError'?'Seleção cancelada · modo offline disponível':e.message;$('menu-hint').textContent=$('connection-status').textContent;}finally{connecting=false;}}
-$('connect').onclick=connect;$('connect-menu').onclick=connect;
-function inactive(){clearInputs();if(game.status==='playing')game.pause();}window.addEventListener('blur',inactive);document.addEventListener('visibilitychange',()=>{if(document.hidden)inactive();last=0;});
-function frame(t){const dt=last?Math.min(t-last,100):0;last=t;if(!document.hidden){for(const h of held.values()){h.wait-=dt;if(h.wait<=0){action(h.name);h.wait+=40;}}if (!ble.connected) {
+if (hardware) {
+  $('connect').hidden = $('connect-menu').hidden = true;
+  menuButtons.forEach(button => button.disabled = true);
+  document.querySelector('.local').innerHTML = '<i></i> MODO ESP32';
+  $('connection-title').textContent = 'ESP32 por Wi-Fi';
+  $('connection-status').textContent = $('menu-hint').textContent = 'Lendo o estado do ESP32…';
+  hardware.poll();
+} else {
+  // User-initiated top-level navigation from the hosted site. Only the embedded page accesses the API.
+  $('connect').onclick = $('connect-menu').onclick = () => location.assign('http://192.168.4.1/');
+}
+function inactive() { clearInputs(); if (game?.status === 'playing') game.pause(); }
+window.addEventListener('blur', inactive);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) inactive();
+  hardware?.poll();
+  last = 0;
+});
+function frame(t){const dt=last?Math.min(t-last,100):0;last=t;if(!document.hidden){for(const h of held.values()){h.wait-=dt;if(h.wait<=0){action(h.name);h.wait+=40;}}if (game) {
   game.tick(dt);
   if (screen !== 'help' && game.status !== screen) showScreen(game.status);
 }
 if (screen === 'playing' || screen === 'paused') renderer.draw(remote || game, Boolean(remote));}requestAnimationFrame(frame);}requestAnimationFrame(frame);
 }
-if(typeof module!=='undefined')module.exports={TetrisEngine,ESP32BLE,SHAPES};
+if(typeof module!=='undefined')module.exports={TetrisEngine,validState,SHAPES};

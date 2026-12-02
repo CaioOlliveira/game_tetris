@@ -1,6 +1,6 @@
 # Firmware Tetris ESP32
 
-Este firmware roda o jogo no **ESP32 DevKit / WROOM-32** e envia o tabuleiro por Bluetooth Low Energy (BLE) ao [site do jogo](https://gametetris-coral.vercel.app/). O navegador do notebook, PC ou celular mostra a partida e pode enviar comandos. Nenhuma tela TFT física é necessária nesta montagem.
+O sketch atual é [TetrisESP32_WiFi.ino](TetrisESP32_WiFi/TetrisESP32_WiFi.ino). A pasta contém também o [site.h](TetrisESP32_WiFi/site.h) pronto para gravar. O ESP32-WROOM-32 cria seu próprio ponto de acesso e serve o site diretamente da Flash. O sketch em `tetris_esp32/` é a versão Bluetooth anterior, com outra pinagem.
 
 ## Componentes e ligações
 
@@ -10,38 +10,42 @@ Este firmware roda o jogo no **ESP32 DevKit / WROOM-32** e envia o tabuleiro por
 | LED esquerda | GPIO 13 | GND via resistor em série |
 | Direita | GPIO 27 | GND |
 | LED direita | GPIO 14 | GND via resistor em série |
-| Girar | GPIO 15 | GND |
-| LED girar | GPIO 16 | GND via resistor em série |
-| Descer | GPIO 21 | GND |
-| LED descer | GPIO 17 | GND via resistor em série |
+| Girar | GPIO 26 | GND |
+| LED girar | GPIO 21 | GND via resistor em série |
+| Descer | GPIO 32 | GND |
+| LED descer | GPIO 22 | GND via resistor em série |
 | Buzzer passivo | GPIO 33 | GND, com circuito de acionamento adequado ao buzzer |
-| Bluetooth vermelho | GPIO 18 | GND via resistor em série |
-| Bluetooth verde | GPIO 19 | GND via resistor em série |
+| Wi-Fi vermelho | GPIO 18 | GND via resistor em série |
+| Wi-Fi verde | GPIO 19 | GND via resistor em série |
 
-Os botões usam `INPUT_PULLUP`: ficam em nível alto quando soltos e são acionados ao ligar o pino ao GND. Esquerda, Direita e Girar atuam uma vez por clique. Durante a partida, segurar Descer acelera a queda. Os quatro LEDs dos botões permanecem acesos. O vermelho indica Bluetooth desconectado e o verde indica conexão ativa. Para o buzzer, confira corrente e tensão do seu módulo; se exceder a capacidade do GPIO, use transistor e resistor. Um buzzer ativo não reproduz as notas do PWM corretamente.
+Os botões usam `INPUT_PULLUP`: ficam em nível alto quando soltos e são acionados ao ligar o pino ao GND. Esquerda, Direita e Girar atuam uma vez por clique. Durante a partida, segurar Descer acelera a queda. Os quatro LEDs dos botões permanecem acesos. O vermelho indica que a rede Wi-Fi está sem clientes. O verde acende quando há pelo menos um cliente associado. Para o buzzer, confira corrente e tensão do seu módulo; se exceder a capacidade do GPIO, use transistor e resistor. Um buzzer ativo não reproduz as notas do PWM corretamente.
 
 ## Instalação e gravação
 
 1. Instale a [Arduino IDE](https://www.arduino.cc/en/software) e a plataforma **esp32 by Espressif Systems** na versão **3.3.12** pelo Gerenciador de Placas. A URL da plataforma é `https://espressif.github.io/arduino-esp32/package_esp32_index.json`.
-2. Instale **NimBLE-Arduino**, versão **2.5.1**, pelo Gerenciador de Bibliotecas.
-3. Abra [`tetris_esp32/tetris_esp32.ino`](tetris_esp32/tetris_esp32.ino) na Arduino IDE. Selecione **ESP32 Dev Module** e a porta USB do ESP32.
-4. Clique em **Upload**. Abra o Monitor Serial em **115200 baud**. O aviso `Tetris ESP32 advertising BLE service` indica que o serviço está anunciado.
-5. Ative o Bluetooth do computador ou celular. Em um navegador com Web Bluetooth, abra `https://gametetris-coral.vercel.app/`, clique em **CONECTAR ESP32** e escolha **Tetris ESP32**. A conexão parte do navegador; não faça pareamento manual nas configurações do sistema.
+2. Abra `firmware/TetrisESP32_WiFi/TetrisESP32_WiFi.ino` na IDE e mantenha o arquivo `site.h` na mesma pasta. WiFi e WebServer fazem parte do pacote Espressif.
+3. Selecione **ESP32 Dev Module**, a porta USB da placa e o esquema de partição padrão para Flash de 4 MB. Clique em **Upload**. O Monitor Serial em **115200 baud** informa a rede e o IP.
+4. No celular, entre na rede **TETRIS-ESP32** com a senha **tetris1234**. Se o sistema avisar que a rede está sem internet, escolha permanecer conectado.
+5. Abra **http://192.168.4.1/** no Safari do iPhone ou no Chrome do Android. Toque em **INICIAR** ou confirme com o botão Girar. Para conferir a resposta da placa, abra **http://192.168.4.1/api/state**.
 
 ### Se a porta do ESP32 não aparecer no Windows
 
 Abra o **Gerenciador de Dispositivos**. Se aparecer **CP2102 USB to UART Bridge Controller** com erro **28**, falta o driver da porta serial. Baixe o **CP210x Universal Windows Driver** na [página oficial da Silicon Labs](https://www.silabs.com/software-and-tools/usb-to-uart-bridge-vcp-drivers), extraia o ZIP e instale `silabser.inf` com uma conta de administrador. No Windows 11, talvez seja necessário usar **Mostrar mais opções** para ver **Instalar**; também é possível escolher **Atualizar driver** no Gerenciador de Dispositivos e apontar para a pasta extraída. Depois, desconecte e reconecte a placa e selecione a nova porta **COM** em **Ferramentas > Porta** na Arduino IDE. A **COM1** interna do PC não é a porta do ESP32.
 
-Para compilar por linha de comando, com Arduino CLI, plataforma e biblioteca instaladas:
+## Compilação e Flash
+
+A partir da raiz do repositório, com Python 3, Arduino CLI e o pacote ESP32 instalados:
 
 ```sh
-arduino-cli compile --fqbn esp32:esp32:esp32 firmware/tetris_esp32
+python scripts/embed_site.py
+arduino-cli compile --fqbn esp32:esp32:esp32 firmware/TetrisESP32_WiFi
 ```
 
-## Compatibilidade e funcionamento
+| Medição nesta versão | Bytes |
+|---|---:|
+| Página em Flash, incluindo o terminador de `SITE_HTML` | 23.670 |
+| Imagem da aplicação Wi-Fi compilada (`.ino.bin`) | 964.800 |
+| Capacidade da partição da aplicação, configuração padrão testada | 1.310.720 |
+| Margem da imagem nessa partição | 345.920 |
 
-O ESP32 anuncia o serviço `702a0001-3a5a-4b2e-9f4c-18c8e6503200`. O site descobre esse serviço, assina notificações do estado e envia `sync`. O ESP32 responde com um JSON terminado em `\n` e continua enviando o estado quando o jogo muda. Mensagens maiores que o MTU negociado são divididas entre notificações, que o site reúne antes de interpretar. Os comandos do site incluem mover, girar, descer, queda instantânea, pausar e reiniciar. O jogo usa as mesmas peças, rotação SRS, pontuação, gravidade e tempo de fixação do modo local.
-
-O site requer **HTTPS** e um navegador com Web Bluetooth, como Chrome no Android ou em desktop com suporte Bluetooth. O modo local do site continua disponível nos demais navegadores. O firmware foi preparado para um navegador conectado por vez. Se você usar outra variante de ESP32, confira se ela tem BLE e adapte os GPIOs no início do arquivo `.ino`.
-
-Ao conectar, o ESP32 exibe o menu no navegador. No controle físico, Esquerda seleciona Como jogar, Descida rápida seleciona Começar e Girar confirma. Ao abrir o manual, pressione Girar novamente para voltar ao menu.
+A imagem já inclui a página. O cabeçalho é gravado como `PROGMEM`, e a rota principal o envia com `send_P`. Ao editar o site ou trocar o esquema de partições, regenere o cabeçalho e confira a nova compilação.

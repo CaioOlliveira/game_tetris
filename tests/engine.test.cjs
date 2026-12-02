@@ -1,6 +1,6 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {TetrisEngine,ESP32BLE}=require('../dist/script.js');
+const {TetrisEngine,validState}=require('../dist/script.js');
 function game(){const g=new TetrisEngine();g.start();return g;}
 test('each 7-bag contains all seven pieces',()=>{const g=game();g.bag=[];for(let n=0;n<100;n++)assert.deepEqual(Array.from({length:7},()=>g.take()).sort(),[1,2,3,4,5,6,7]);});
 test('walls, floor and placed cells block movement',()=>{const g=game();g.active={id:2,m:[[2,2],[2,2]],x:0,y:18,r:0};g.move(-1);assert.equal(g.active.x,0);assert.equal(g.down(),false);g.active.x=8;g.move(1);assert.equal(g.active.x,8);g.board[17][8]=1;assert.equal(g.collides(g.active.m,8,17),true);});
@@ -10,6 +10,15 @@ test('four rotations restore the same matrix',()=>{const g=game();for(let id=1;i
 test('I piece kicks away from left wall',()=>{const g=game();g.active={id:1,m:[[0,0,1,0],[0,0,1,0],[0,0,1,0],[0,0,1,0]],x:-2,y:5,r:1};g.rotate();assert.equal(g.active.r,2);assert.equal(g.active.x,0);assert(!g.collides(g.active.m,g.active.x,g.active.y));});
 test('blocked spawn and fixation above ceiling cause game over',()=>{const g=game();g.board[0].fill(1);g.next=2;g.spawn();assert.equal(g.status,'over');g.start();g.active={id:2,m:[[2,2],[2,2]],x:4,y:-1,r:0};g.fix();assert.equal(g.status,'over');});
 test('lock delay fixes at 500 ms',()=>{const g=game();g.active={id:2,m:[[2,2],[2,2]],x:4,y:18,r:0};g.tick(499);assert.equal(g.board[19][4],0);g.tick(1);assert.equal(g.board[19][4],2);});
-test('BLE state validation rejects malformed data',()=>{const s={v:1,board:Array.from({length:20},()=>Array(10).fill(0)),active:null,next:1,score:0,level:1,lines:0,status:'playing'};assert(ESP32BLE.valid(s));assert(!ESP32BLE.valid({...s,board:[]}));assert(!ESP32BLE.valid({...s,score:-1}));assert(!ESP32BLE.valid({...s,next:8}));assert(!ESP32BLE.valid({...s,active:{id:2,m:[[2,2],[2,2]],x:9,y:0}}));});
-test('BLE reassembles fragmented and consecutive newline messages',()=>{const states=[],ble=new ESP32BLE(s=>states.push(s),()=>{});const s={v:1,board:Array.from({length:20},()=>Array(10).fill(0)),active:null,next:1,score:0,level:1,lines:0,status:'playing'},raw=JSON.stringify(s)+'\n';const enc=new TextEncoder();ble.receive(enc.encode(raw.slice(0,80)));assert.equal(states.length,0);ble.receive(enc.encode(raw.slice(80)+raw));assert.equal(states.length,2);});
+test('accepts the Wi-Fi firmware state including its 4x4 active piece and menu', () => {
+  const g = game();
+  const active = {id: 1, x: 3, y: -1, m: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]]};
+  const state = {v: 1, board: g.board, active, next: 2, score: 0, lines: 0, level: 1,
+    status: 'paused', screen: 'menu', menuSelection: 0};
+  assert(validState(state));
+  assert(validState({...state, status: 'playing', screen: 'playing'}));
+  for (const invalid of [{board: []}, {active: null}, {level: 0}, {screen: 'unknown'}, {menuSelection: 9}]) {
+    assert(!validState({...state, ...invalid}));
+  }
+});
 test('random gameplay preserves board size, IDs and collision invariants',()=>{const g=game();for(let i=0;i<15000;i++){if(g.status==='over')g.start();const n=Math.random();if(n<.25)g.move(-1);else if(n<.5)g.move(1);else if(n<.7)g.rotate();else if(n<.8)g.hardDrop();else g.tick(100);assert.equal(g.board.length,20);assert(g.board.every(r=>r.length===10&&r.every(v=>v>=0&&v<=7)));if(g.status==='playing')assert(!g.collides(g.active.m,g.active.x,g.active.y));}});
